@@ -1,0 +1,300 @@
+# The mallorn TinyGo fork
+
+This checkout is the TinyGo toolchain every mallorn firmware is built with:
+the upstream release TinyGo ships, plus a short stack of patches that
+upstream does not carry yet. A firmware build takes the compiler binary from
+Homebrew and the runtime, the `machine` package, the linker scripts and the
+target definitions from this tree.
+
+The fork follows the model of the GopherJS fork, whose map is
+`~/git/gopherjs/ui5deploy/GopherJS.md`: a fork on GitHub, the latest upstream
+release plus one commit per patch, rebased onto each new upstream release.
+A packaged build of the fork, as GopherJS has through mbuilder, does not
+exist; a build points the Homebrew compiler at this tree instead, as
+[How a build uses the fork](#how-a-build-uses-the-fork) describes.
+
+## Where the fork lives
+
+| What                  | Where                                                                                                          |
+|-----------------------|----------------------------------------------------------------------------------------------------------------|
+| Fork                  | `https://github.com/mkke/tinygo`, remote `origin`; pushes go to `git@github.com:mkke/tinygo.git`, its push URL |
+| Upstream              | `https://github.com/tinygo-org/tinygo`, remote `upstream`                                                      |
+| Checkout              | `/Users/ms/git/tinygo`                                                                                         |
+| Branch with the stack | `master`, the upstream release tag plus one commit per patch                                                   |
+| Upstream development  | `dev`, upstream's branch as the fork was created; not built from                                               |
+| Compiler binary       | `/opt/homebrew/opt/tinygo/libexec/tinygo`, from the Homebrew formula `tinygo`                                  |
+| This document         | `MallornFork.md` in the checkout, imported by its `CLAUDE.md`                                                  |
+
+`master` is not upstream's `dev` branch. Upstream releases from tags, and the
+Homebrew compiler is built from a release tag, so the stack sits on that tag.
+
+## The patch stack
+
+Every patch is one commit on `master`, above the release tag. The table is
+the record of the stack: a change to a patch updates its row in the same
+commit.
+
+| Patch                                       | Files                            | What it does                                                                                                                                                                     | State                                                  |
+|---------------------------------------------|----------------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|--------------------------------------------------------|
+| This document and `CLAUDE.md`               | `MallornFork.md`, `CLAUDE.md`    | Records how the fork is built, used and updated.                                                                                                                                 | committed                                              |
+| ESP32-S3 idle wait with `waiti`             | `src/runtime/runtime_esp32s3.go` | `sleepTicks` halts the CPU with `waiti` until the next interrupt instead of polling the clock, without the `cores` scheduler only. Upstream polls, so the CPU runs at full load. | in the working tree, not committed, not run on a board |
+| `.coexsleepiram` in the ESP32 linker script | `targets/esp32.ld`               | Places `.coexsleepiram*` in IRAM next to `.coexiram*`, so espradio can drop the section rename in its `patch-esp32` target.                                                      | planned                                                |
+| Regulator voltages and OCode from eFuse     | `src/runtime/runtime_esp32s3.go` | Raises the digital and RTC regulators to the chip's eFuse calibration before the switch to 240 MHz, and sets the bandgap OCode, as ESP-IDF's `rtc_clk.c` and `rtc_init.c` do.    | planned                                                |
+
+A patch that upstream merges drops out at the next rebase. A patch worth
+upstream gets a pull request to `tinygo-org/tinygo` once it has run on
+hardware; the pull request is public and is the user's decision.
+
+## How a build uses the fork
+
+A build runs the Homebrew compiler binary with `TINYGOROOT` set to this
+checkout:
+
+```sh
+TINYGOROOT=/Users/ms/git/tinygo GOTOOLCHAIN=local \
+  /opt/homebrew/opt/tinygo/libexec/tinygo build -target=esp32s3-generic -o unit.bin ./firmware/unit
+```
+
+- `TINYGOROOT` names the tree the compiler reads its runtime, `machine`
+  package, device files, linker scripts and target definitions from. The
+  compiler accepts a directory as its root when it holds
+  `src/runtime/runtime.go` (`goenv/goenv.go`, `sourceDir` and `isSourceDir`),
+  and stops with `error: $TINYGOROOT was not set to the correct root`
+  otherwise.
+- `GOTOOLCHAIN=local` keeps the `go` command TinyGo runs at the installed
+  version. TinyGo supports a bounded range of Go releases and refuses one it
+  does not know.
+- `/opt/homebrew/opt/tinygo` is Homebrew's link to the installed version of
+  the formula, so the path stays valid across `brew upgrade tinygo`.
+- `tinygo flash`, `tinygo test` and every other subcommand take the root the
+  same way.
+
+TinyGo compiles the runtime and the `machine` package from source on every
+build, so a patch in this tree takes effect at the next build. Nothing is
+installed or rebuilt.
+
+### Why not the `tinygo` command on PATH
+
+`/opt/homebrew/bin/tinygo` is a script that Homebrew writes:
+
+```sh
+#!/bin/bash
+TINYGOROOT="/opt/homebrew/Cellar/tinygo/0.45.0" exec "/opt/homebrew/Cellar/tinygo/0.45.0/libexec/tinygo"  "$@"
+```
+
+It sets `TINYGOROOT` to the Homebrew tree itself and so overrides a
+`TINYGOROOT` set by the caller. A build through it uses upstream's runtime
+whatever the environment says. Only the binary under `libexec` takes the
+root from the environment.
+
+### The compiler and the tree must be the same release
+
+The compiler binary and the runtime source are released together, and a
+compiler of one release is not built to compile the runtime of another. The
+release of the Homebrew compiler and the tag under `master` must therefore
+be the same:
+
+```sh
+/opt/homebrew/opt/tinygo/libexec/tinygo version
+grep 'const version' /Users/ms/git/tinygo/goenv/version.go
+```
+
+The first prints `tinygo version 0.45.0 darwin/arm64 (using go version
+go1.27.4 and LLVM version 22.1.4)`, the second `const version = "0.45.0"`.
+After `brew upgrade tinygo` the two differ until the stack is rebased onto
+the new tag ([Moving to a new upstream release](#moving-to-a-new-upstream-release)).
+A Makefile that builds with the fork compares the two before every build,
+as [Using the fork from a Makefile](#using-the-fork-from-a-makefile) shows.
+
+### Checking which tree a build used
+
+`tinygo env` prints the root the compiler resolves:
+
+```sh
+TINYGOROOT=/Users/ms/git/tinygo /opt/homebrew/opt/tinygo/libexec/tinygo env TINYGOROOT
+```
+
+With no patch in the tree, a build through the fork produces the same
+firmware as a build through the Homebrew tree:
+
+- The flash images (`-o unit.bin`) of the ESP32 unit firmware are
+  identical byte for byte.
+- The ELF files differ only in the size of `.strtab`, which holds the
+  root's path, and the section-header offset that follows from it. After
+  `llvm-objcopy --strip-debug` the Pico 2 W jig firmware's ELF files are
+  identical.
+
+A patched tree produces different code, which is how a build shows it read
+the fork.
+
+## Using the fork from a Makefile
+
+A Makefile that builds firmware names the tree and the compiler in
+variables a caller can override, and builds through them:
+
+```makefile
+TINYGOROOT      ?= $(HOME)/git/tinygo
+TINYGO_COMPILER ?= /opt/homebrew/opt/tinygo/libexec/tinygo
+TINYGO           = TINYGOROOT=$(TINYGOROOT) GOTOOLCHAIN=local $(TINYGO_COMPILER)
+```
+
+`TINYGO` is then used as the command in every recipe, `$(TINYGO) build ...`
+and `$(TINYGO) flash ...`. A build that has to use upstream, to compare
+against it, runs with `TINYGOROOT=/opt/homebrew/opt/tinygo`.
+
+A build record that keeps an image for later analysis also records the
+fork's commit and its uncommitted files, because the runtime the image was
+built from is part of what the image is:
+
+```sh
+git -C $(TINYGOROOT) rev-parse HEAD
+git -C $(TINYGOROOT) status --short -- src targets
+```
+
+The reference instance is the viti-styrmis `Makefile` (variables above the
+Heltec targets, used by `unit-image`, `heltec`, `heltec-nolora` and
+`$(JIG_UF2)`). `grep -l TINYGOROOT ~/git/*/Makefile` finds every Makefile
+that builds with the fork.
+
+## What the checkout holds that git does not
+
+| Path                                                        | What                                                              | Made by                                             |
+|-------------------------------------------------------------|-------------------------------------------------------------------|-----------------------------------------------------|
+| `src/device/esp/*.go`                                       | Register definitions of the ESP32 chips                           | `make gen-device-esp`, ignored by `.gitignore`      |
+| `src/device/rp/*.go`                                        | Register definitions of the RP2040 and RP2350                     | `make gen-device-rp`, ignored by `.gitignore`       |
+| `lib/clang`                                                 | Link to `/opt/homebrew/opt/tinygo/lib/clang`, Clang's own headers | `ln -sfn`, by hand; never committed                 |
+| `build/`                                                    | The device generators `gen-device-svd` and `gen-device-avr`       | the `gen-device-*` targets, ignored by `.gitignore` |
+| `lib/picolibc`, `src/net`, `lib/cmsis-svd`, `lib/esp32-svd` | Submodules the ESP and RP builds and the device generation need   | `git submodule update --init`                       |
+
+- A release of TinyGo ships the generated device files and Clang's headers
+  inside its root. A source checkout has neither, so a build through a fresh
+  checkout fails until they exist.
+- `lib/clang` holds headers such as `stdbool.h` that the C parts of a build,
+  espradio's included, compile against. It points at Homebrew's tree, whose
+  Clang is the one the compiler binary was built with.
+- A family whose device files are missing fails the build with `undefined:`
+  errors on its register names, such as `undefined: rp.WATCHDOG` for a
+  Pico 2 W build without `gen-device-rp`. `make gen-device` generates every
+  family; it needs every submodule.
+- The other submodules (`lib/nrfx`, `lib/CMSIS`, `lib/avr`, `lib/stm32-svd`,
+  `lib/py32-svd`, `lib/wasi-libc`, `lib/musl`, `lib/mingw-w64`,
+  `lib/macos-minimal-sdk`, `lib/bdwgc`, `lib/binaryen`) serve chip families
+  and hosts no mallorn firmware targets. Fetch the one a new target names
+  when its build asks for it.
+
+## Setting up a checkout
+
+On a machine without the checkout:
+
+1. Install the compiler: `brew install tinygo`. Note the release
+   `/opt/homebrew/opt/tinygo/libexec/tinygo version` prints.
+2. Clone the fork and add upstream:
+
+   ```sh
+   git clone https://github.com/mkke/tinygo /Users/ms/git/tinygo
+   cd /Users/ms/git/tinygo
+   git remote set-url --push origin git@github.com:mkke/tinygo.git
+   git remote add upstream https://github.com/tinygo-org/tinygo
+   git fetch upstream --tags
+   ```
+
+3. Check out `master`. Once the fork's `master` is on GitHub,
+   `git checkout master` takes it. Before that, `master` exists only in the
+   one checkout ([Publishing](#publishing)).
+4. Fetch the submodules the builds need:
+
+   ```sh
+   git submodule update --init --depth 1 lib/picolibc src/net lib/cmsis-svd lib/esp32-svd
+   ```
+
+5. Generate the device files and link Clang's headers:
+
+   ```sh
+   make gen-device-esp gen-device-rp
+   ln -sfn /opt/homebrew/opt/tinygo/lib/clang lib/clang
+   ```
+
+6. Check the release ([The compiler and the tree must be the same
+   release](#the-compiler-and-the-tree-must-be-the-same-release)) and build
+   a firmware through the fork
+   ([How a build uses the fork](#how-a-build-uses-the-fork)).
+
+The generated files can be compared with the ones Homebrew ships, which
+come from the same generator and the same register descriptions:
+`cmp src/device/rp/rp2350.go /opt/homebrew/opt/tinygo/src/device/rp/rp2350.go`.
+
+## Adding or changing a patch
+
+- Work on `master` in this checkout. Each patch is one commit, so a rebase
+  carries it as a unit and drops it whole when upstream merges it.
+- Follow upstream's comment and message style (`AGENTS.md` in this tree):
+  short comments with a reference to the datasheet or manual section they
+  rest on, no tool attributions.
+- Build every firmware that uses the fork through the patched tree, run
+  the changed behaviour on hardware, and record the measurement in the
+  consuming repository's documents before the commit.
+- Update the patch's row in [The patch stack](#the-patch-stack) in the same
+  commit.
+- While `master` is not published, a change to a committed patch goes into
+  that patch's commit, and the commit's message describes the patch as it
+  then stands. No `fixup!` commit is made. `git commit-tree` builds each
+  commit of the stack again from its tree, and `git update-ref` moves
+  `master`; neither touches the working tree, so uncommitted work in it
+  stays. Once `master` is published, a rewrite needs a force push, which
+  only the user runs.
+
+## Moving to a new upstream release
+
+The compiler and the tree must move together, in this order:
+
+1. `brew upgrade tinygo`. The compiler now reports the new release, and every
+   build through the fork stops at the release check until step 4.
+2. Fetch the new tag: `git fetch upstream --tags`.
+3. Rebase the stack onto it, naming the old tag as the base:
+
+   ```sh
+   git rebase --onto v<new> v<old> master
+   ```
+
+   A patch upstream has merged shows up as a conflict or an empty commit and
+   is dropped. Update [The patch stack](#the-patch-stack).
+4. Bring the submodules to the new tag's commits and regenerate:
+
+   ```sh
+   git submodule update --init --depth 1 lib/picolibc src/net lib/cmsis-svd lib/esp32-svd
+   make gen-device-esp gen-device-rp
+   ```
+
+5. Build every consuming firmware through the fork, and flash and run the
+   ones whose runtime path a patch touches.
+6. Publish `master`. A rebase rewrites published history, so the push is a
+   force push, which only the user runs ([Publishing](#publishing)).
+
+## Publishing
+
+- The fork's `master` goes to `origin`, `github.com/mkke/tinygo`, which is
+  public. Every push is the user's decision; an agent lists the outgoing
+  commits and asks.
+- Fetches use HTTPS, which needs no login. Pushes use SSH through the push
+  URL, because this machine holds no HTTPS credential for GitHub: a push
+  over HTTPS stops with `could not read Username for 'https://github.com'`.
+  A new checkout sets the push URL with
+  `git remote set-url --push origin git@github.com:mkke/tinygo.git`. The
+  SSH key asks for a touch on every push, so an agent announces the push
+  before it runs it. The drivers fork, `~/git/tinygo-drivers`, is set up
+  the same way.
+- A push after a rebase needs `--force-with-lease`. The agent push tool
+  refuses force pushes, so the user runs it.
+- `lib/clang` and the generated files are never committed: the first is a
+  link into one machine's Homebrew tree, the second is ignored output.
+
+## Failures and what they mean
+
+| Message                                                           | Cause                                                                   | Fix                                                                       |
+|-------------------------------------------------------------------|-------------------------------------------------------------------------|---------------------------------------------------------------------------|
+| `error: $TINYGOROOT was not set to the correct root`              | `TINYGOROOT` names a directory without `src/runtime/runtime.go`         | Point it at the checkout's top directory                                  |
+| `undefined: rp.WATCHDOG` and similar register names               | The device files of that chip family were never generated               | `make gen-device-<family>` in the checkout                                |
+| `stdbool.h` or another standard C header not found                | `lib/clang` is missing or points at a removed Homebrew version          | `ln -sfn /opt/homebrew/opt/tinygo/lib/clang lib/clang`                    |
+| The release check of a Makefile fails after `brew upgrade tinygo` | The compiler moved to a new release and the stack did not               | [Moving to a new upstream release](#moving-to-a-new-upstream-release)     |
+| A build shows no effect of a patch                                | It ran through `/opt/homebrew/bin/tinygo`, which forces Homebrew's root | Build through `/opt/homebrew/opt/tinygo/libexec/tinygo` with `TINYGOROOT` |
+| `could not read Username for 'https://github.com'` on a push      | The checkout has no SSH push URL, so the push went over HTTPS           | `git remote set-url --push origin git@github.com:mkke/tinygo.git`         |
