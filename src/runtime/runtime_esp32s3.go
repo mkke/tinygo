@@ -3,6 +3,7 @@
 package runtime
 
 import (
+	"device"
 	"device/esp"
 	"device/xtensa"
 	"machine"
@@ -178,8 +179,22 @@ func initTimerInterrupt() {
 	timerAlarmInterrupt.Enable()
 }
 
-// sleepTicks spins until the given number of ticks have elapsed, using the
-// TIMG0 alarm interrupt to avoid busy-waiting for the entire duration.
+// waitForInterrupt halts the CPU until an interrupt arrives, unless one has
+// already been handled since interruptPending was cleared. With interrupts
+// masked, an interrupt that arrives after the check stays pending, and waiti
+// takes it at once: waiti lowers PS.INTLEVEL and halts in one step (Xtensa
+// ISA Reference Manual, WAITI).
+func waitForInterrupt(core uint32) {
+	state := interrupt.Disable()
+	if interruptPending[core].Get() == 0 {
+		device.Asm("waiti 0")
+	}
+	interrupt.Restore(state)
+}
+
+// sleepTicks waits until the given number of ticks have elapsed. The TIMG0
+// alarm interrupt ends the wait. Without the cores scheduler the CPU halts
+// until an interrupt; with it, the CPU polls the clock.
 func sleepTicks(d timeUnit) {
 	printlock()
 	machine.FlushSerial()
@@ -204,6 +219,10 @@ func sleepTicks(d timeUnit) {
 		for interruptPending[core].Get() == 0 {
 			if ticks() >= target || sleepWoken(core) {
 				return
+			}
+			// The cores scheduler sets sleepWoken from another core without an interrupt.
+			if !hasParallelism {
+				waitForInterrupt(core)
 			}
 		}
 	}
