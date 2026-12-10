@@ -105,6 +105,10 @@
     .long _flash_data_mmu_index
 .Lflash_data_mmu_pages:
     .long _flash_data_mmu_pages
+// Nonzero when the image is built to start from a second-stage bootloader
+// slot (--defsym=__slot_boot=1), see step 4f2.
+.Lslot_boot:
+    .long _slot_boot
 
 .global call_start_cpu0
 call_start_cpu0:
@@ -268,6 +272,42 @@ call_start_cpu0:
     l32r a4, .LCache_Disable_DCache
     callx4 a4
 
+    // 4f2. Find the flash offsets of IROM in a3 and of DROM in a0, which
+    //      callx4 keeps. The ESP-IDF second-stage bootloader maps the IROM
+    //      and DROM segments of the app it starts, IROM at entry 0 (IROM
+    //      starts at 0x42000000) and DROM at entry _drom_mmu_index, see
+    //      set_cache_and_start_app in bootloader_utility.c. The page it
+    //      mapped minus the page the builder patched in is the offset.
+    //      Entry bits 14 (invalid) and 15 (PSRAM) are clear for a flash
+    //      page, see SOC_MMU_INVALID in esp-idf soc/esp32s3 mmu.h. An image
+    //      started by the ROM has no such mapping, so the lookup runs only
+    //      in a slot build; elsewhere both offsets are 0. call_start_cpu0
+    //      never returns, so a0 is free.
+    movi a3, 0
+    movi a0, 0
+    l32r a9, .Lslot_boot
+    beqz a9, .Lslot_offset_done
+    l32r a8, .Lmmu_table_base
+    movi a11, 3
+    slli a11, a11, 14                  // a11 = 0xC000
+    l32i a9, a8, 0
+    and  a10, a9, a11
+    bnez a10, .Lslot_offset_done
+    slli a3, a9, 16                    // a3 = physical address of the page
+    l32r a9, .Lirom_flash_addr
+    l32i a9, a9, 0
+    sub  a3, a3, a9
+    l32r a10, .Ldrom_mmu_index
+    addx4 a10, a10, a8
+    l32i a9, a10, 0
+    and  a10, a9, a11
+    bnez a10, .Lslot_offset_done
+    slli a0, a9, 16
+    l32r a9, .Ldrom_flash_addr
+    l32i a9, a9, 0
+    sub  a0, a0, a9
+.Lslot_offset_done:
+
     // 4g. Initialize MMU (resets all 512 entries to invalid = 0x4000)
     mov  a5, a1
     l32r a4, .LCache_MMU_Init
@@ -285,12 +325,15 @@ call_start_cpu0:
     callx4 a4
 
     // 4i. Map IROM, DROM and the machine.Flash area. Each loop writes a2
-    //     entries from a10 with physical pages counting up from a9.
+    //     entries from a10 with physical pages counting up from a9. IROM
+    //     moves by a3 and DROM by a0; the machine.Flash area is an
+    //     absolute flash range.
     l32r a8, .Lmmu_table_base
 
     mov  a10, a8
     l32r a9, .Lirom_flash_addr
     l32i a9, a9, 0
+    add  a9, a9, a3
     srli a9, a9, 16
     l32r a2, .Lirom_mmu_pages
 .Lirom_map_loop:
@@ -306,6 +349,7 @@ call_start_cpu0:
     addx4 a10, a10, a8
     l32r a9, .Ldrom_flash_addr
     l32i a9, a9, 0
+    add  a9, a9, a0
     srli a9, a9, 16
     l32r a2, .Ldrom_mmu_pages
 .Ldrom_map_loop:

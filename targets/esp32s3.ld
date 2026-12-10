@@ -181,15 +181,21 @@ SECTIONS
     _drom_flash_offset =
         _ram_image_size + SIZEOF(.text);
 
+    /* A slot build (--defsym=__slot_boot=1) is converted into an ESP-IDF app
+     * image, whose segment 0 is DROM with its data at image offset 0x20 and
+     * an esp_app_desc_t at its start (ESP-IDF esp_image_format.c,
+     * verify_segment_header). The low 16 bits of the DROM VMA must therefore
+     * be 0x20, and the first 256 bytes are left for the converter to fill. */
     .rodata_dummy (NOLOAD): ALIGN(4)
     {
         . += _irom_mmu_pages * 0x10000;
-        . += _drom_flash_offset % 0x10000;
+        . += DEFINED(__slot_boot) ? 0x20 : _drom_flash_offset % 0x10000;
     } >DROM
 
     .rodata : ALIGN(4)
     {
         _drom_start = .;
+        . += DEFINED(__slot_boot) ? 256 : 0;
         *(.rodata*)
         . = ALIGN(4);
         _drom_end = .;
@@ -246,15 +252,28 @@ PROVIDE( g_rom_spiflash_dummy_len_plus = 0x3fcefffd );
 _stack_size = 4K;
 
 /* MMU entries for esp32s3.S. DROM follows IROM in the shared table, and the
- * machine.Flash area follows DROM. It starts at the first 4K sector after DROM. */
+ * machine.Flash area follows DROM. By default the area starts at the first
+ * 4K sector after the image and ends at 4M. A build sets an absolute flash
+ * range with --defsym=__flash_region_start=<offset> and
+ * --defsym=__flash_region_end=<offset>, which an image that starts from a
+ * bootloader slot needs, since its own end moves with the slot. */
 _drom_mmu_index = (_drom_start - 0x3C000000) / 0x10000;
 _drom_mmu_pages = (_drom_end - 0x3C000000 + 0xFFFF) / 0x10000 - _drom_mmu_index;
 _drom_flash_start = _drom_flash_offset - _drom_flash_offset % 0x10000 + _drom_start % 0x10000;
 _drom_flash_end = (_drom_flash_start < _drom_flash_offset ? _drom_flash_start + 0x10000 : _drom_flash_start) + (_drom_end - _drom_start);
-__flash_data_phys = ALIGN(_drom_flash_end, 4096);
-_flash_data_phys_end = MAX(__flash_data_phys, 4M);
+__flash_data_phys = DEFINED(__flash_region_start) ? __flash_region_start : ALIGN(_drom_flash_end, 4096);
+_flash_data_phys_end = DEFINED(__flash_region_end) ? __flash_region_end : MAX(__flash_data_phys, 4M);
 _flash_data_mmu_index = _drom_mmu_index + _drom_mmu_pages;
 _flash_data_mmu_pages = (_flash_data_phys_end + 0xFFFF) / 0x10000 - __flash_data_phys / 0x10000;
+ASSERT(__flash_data_phys % 4096 == 0, "__flash_region_start is not a multiple of 4K")
+ASSERT(_flash_data_phys_end % 4096 == 0, "__flash_region_end is not a multiple of 4K")
+ASSERT(_flash_data_phys_end >= __flash_data_phys, "__flash_region_end is below __flash_region_start")
+ASSERT(_flash_data_mmu_index + _flash_data_mmu_pages <= 256, "the machine.Flash area does not fit the flash MMU entries below PSRAM")
+
+/* Read by esp32s3.S: nonzero makes the startup code map IROM and DROM at
+ * the pages the ESP-IDF second-stage bootloader mapped them at. */
+_slot_boot = DEFINED(__slot_boot) ? __slot_boot : 0;
+ASSERT(!DEFINED(__slot_boot) || _drom_start % 0x10000 == 0x20, "a slot build needs DROM at offset 0x20 of its page; an input section aligned to more than 32 bytes moved it")
 PROVIDE(__flash_data_start = 0x3C000000 + _flash_data_mmu_index * 0x10000 + __flash_data_phys % 0x10000);
 PROVIDE(__flash_data_end = __flash_data_start + (_flash_data_phys_end - __flash_data_phys));
 
