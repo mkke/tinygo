@@ -45,6 +45,10 @@ MEMORY
      * by machine_esp32*_psram*.go. Disjoint from all flash entries.
      * A board with PSRAM sets its size with --defsym=__psram_size. */
     PSRAM (rw): ORIGIN = 0x3D000000, LENGTH = DEFINED(__psram_size) ? __psram_size : 0
+
+    /* RTC slow memory on the data bus (ESP-IDF soc/esp32s3 soc.h,
+     * SOC_RTC_DATA_LOW to SOC_RTC_DATA_HIGH). */
+    RTC_SLOW (rw) : ORIGIN = 0x50000000, LENGTH = 8K
 }
 
 /* The entry point. It is set in the image flashed to the chip, so must be
@@ -208,6 +212,16 @@ SECTIONS
         . = ALIGN(16);
         _epsram = ABSOLUTE(.);
     } > PSRAM
+
+    /* Variables a reset keeps, placed with //go:section .rtc_noinit. Neither
+     * the image nor the startup code loads or clears them, so they hold
+     * random bytes after power-on (ESP-IDF esp32s3 sections.ld.in,
+     * .rtc_noinit). */
+    .rtc_noinit (NOLOAD) : ALIGN(4)
+    {
+        *(.rtc_noinit .rtc_noinit.*)
+        . = ALIGN(4);
+    } > RTC_SLOW
 
     /DISCARD/ :
     {
