@@ -29,6 +29,10 @@ func HardFault_Handler() {
 	fault := GetFaultStatus()
 	spValid := !fault.Bus().ImpreciseDataBusError()
 
+	// Hand the fault to the panic hook before printing, so a hook that
+	// resets the chip runs even when the print faults again.
+	callPanicHook("hard fault", hardFaultPC(sp, spValid))
+
 	print("fatal error: ")
 	if spValid && uintptr(unsafe.Pointer(sp)) < 0x20000000 {
 		print("stack overflow? ")
@@ -123,6 +127,21 @@ func HardFault_Handler() {
 
 	println()
 	abort()
+}
+
+// hardFaultPC returns the address of the faulting instruction, or 0 when
+// no exception frame can be read. The NVIC stacks the frame on the PSP
+// while a goroutine runs and on the MSP otherwise; a fault in an interrupt
+// that preempted a goroutine is therefore reported at the goroutine's PC.
+func hardFaultPC(sp *interruptStack, spValid bool) uintptr {
+	psp := task.GoroutineStack()
+	if task.Current() != nil && psp >= 0x20000000 && psp < uintptr(unsafe.Pointer(&heapEndSymbol))-unsafe.Sizeof(interruptStack{}) {
+		return (*interruptStack)(unsafe.Pointer(psp)).PC
+	}
+	if spValid && uintptr(unsafe.Pointer(&sp.PC)) >= 0x20000000 {
+		return sp.PC
+	}
+	return 0
 }
 
 // Descriptions are sourced from the K66 SVD and

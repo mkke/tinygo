@@ -15,6 +15,10 @@ func HardFault_Handler() {
 	// to print the PC value at the time of the hard fault, for example.
 	sp := (*interruptStack)(llvm_sponentry())
 
+	// Hand the fault to the panic hook before printing, so a hook that
+	// resets the chip runs even when the print faults again.
+	callPanicHook("hard fault", sp.PC)
+
 	print("panic: runtime error at ", sp.PC, ": HardFault with sp=", sp)
 	// TODO: try to find the cause of the hard fault. Especially on Cortex-M3
 	// and higher it is possible to find more detailed information in special

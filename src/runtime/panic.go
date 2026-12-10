@@ -43,6 +43,38 @@ type deferFrame struct {
 	DeferPtr   unsafe.Pointer                 // head of the stack-allocated defer list
 }
 
+// panicHook receives the message of a panic that ends the program, and the
+// address it happened at where that is known (0 otherwise), just before
+// the trap or the abort that ends it. A program sets it with setPanicHook,
+// which it reaches through //go:linkname. The hook may reset the chip
+// instead of returning.
+var panicHook func(message string, pc uintptr)
+
+func setPanicHook(hook func(message string, pc uintptr)) {
+	panicHook = hook
+}
+
+// callPanicHook calls the hook once, so a panic inside it does not call it
+// again.
+func callPanicHook(message string, pc uintptr) {
+	if hook := panicHook; hook != nil {
+		panicHook = nil
+		hook(message, pc)
+	}
+}
+
+// panicMessage returns the text of a panic value that is a string or an
+// error, and "" for any other value.
+func panicMessage(message interface{}) string {
+	switch m := message.(type) {
+	case string:
+		return m
+	case error:
+		return m.Error()
+	}
+	return ""
+}
+
 type panicState uint8
 
 const (
@@ -80,6 +112,7 @@ func startPanicUnwind(message interface{}, state panicState) bool {
 func panicOrGoexit(message interface{}, panicking panicState) {
 	// Goexit must run deferred calls regardless of the panic strategy.
 	if panicking != panicGoexit && panicStrategy() == tinygo.PanicStrategyTrap {
+		callPanicHook(panicMessage(message), 0)
 		trap()
 	}
 	if startPanicUnwind(message, panicking) {
@@ -98,6 +131,7 @@ func panicOrGoexit(message interface{}, panicking panicState) {
 	if rewindPanic() {
 		return
 	}
+	callPanicHook(panicMessage(message), 0)
 	abort()
 }
 
@@ -112,17 +146,24 @@ func runtimePanic(err Error) {
 // recovered, such as exhausting the heap.
 func runtimeFatal(msg string) {
 	if panicStrategy() == tinygo.PanicStrategyTrap {
+		callPanicHook(msg, 0)
 		trap()
 	}
 	printstring("fatal error: ")
 	printstring(msg)
 	printnl()
+	callPanicHook(msg, 0)
 	abort()
 }
 
 func runtimePanicAt(addr unsafe.Pointer, err Error) {
 	clearPanicReplay()
+	pc := uintptr(0)
+	if hasReturnAddr {
+		pc = uintptr(addr) - callInstSize
+	}
 	if panicStrategy() == tinygo.PanicStrategyTrap {
+		callPanicHook(err.Error(), pc)
 		trap()
 	}
 	// Use the normal panic mechanism so that this runtime error
@@ -134,9 +175,10 @@ func runtimePanicAt(addr unsafe.Pointer, err Error) {
 	printstring(err.Error())
 	if hasReturnAddr {
 		printstring(" at ")
-		printptr(uintptr(addr) - callInstSize)
+		printptr(pc)
 	}
 	printnl()
+	callPanicHook(err.Error(), pc)
 	abort()
 }
 
