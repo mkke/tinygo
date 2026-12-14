@@ -8,6 +8,7 @@ SECTIONS
     /* Program code and read-only data goes to FLASH_TEXT. */
     .text :
     {
+        _text_start = .;   /* used by the panic unwinder */
         KEEP(*(.isr_vector))
         KEEP(*(.after_isr_vector)) /* for the RP2350 */
         *(.text)
@@ -15,6 +16,7 @@ SECTIONS
         *(.rodata)
         *(.rodata.*)
         . = ALIGN(4);
+        _text_end = .;     /* used by the panic unwinder */
     } >FLASH_TEXT
 
     .tinygo_stacksizes :

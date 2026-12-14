@@ -99,6 +99,12 @@ func startPanicUnwind(message interface{}, state panicState) bool {
 	if frame == nil {
 		return false
 	}
+	if !deferFrameIntact(frame) {
+		// Unwinding would jump to an address read from overwritten memory.
+		// End the program with this panic instead, which prints it and
+		// calls the panic hook.
+		return false
+	}
 	if state&panicTrue != 0 {
 		// Preserve a suspended Goexit so it can resume if this panic is
 		// recovered.
