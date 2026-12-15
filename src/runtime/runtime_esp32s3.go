@@ -68,6 +68,9 @@ func main() {
 	// We do this gradually to allow PLL and system to stabilize.
 	esp.SYSTEM.SetCPU_PER_CONF_PLL_FREQ_SEL(1)
 
+	// Raise the core voltages before the CPU clock goes above 80MHz.
+	raiseRegulators()
+
 	// First switch to 160MHz (intermediate step)
 	esp.SYSTEM.SetCPU_PER_CONF_CPUPERIOD_SEL(1)
 	// Small delay to let PLL stabilize at 160MHz
@@ -105,6 +108,104 @@ func main() {
 	// Fallback: if main ever returns, hang the CPU.
 	exit(0)
 }
+
+// The regulator voltage registers on the internal analog I2C bus, each setting in bits 4-0
+// (ESP-IDF regi2c_dig_reg.h, I2C_DIG_REG_EXT_RTC_DREG and I2C_DIG_REG_EXT_DIG_DREG).
+const (
+	regulatorBlock = 0x6D
+	regulatorHost  = 1
+	regulatorRTC   = 4
+	regulatorDig   = 6
+)
+
+// raiseRegulators sets the digital and RTC regulator voltages for 240MHz as
+// ESP-IDF does (esp_hw_support/port/esp32s3/rtc_init.c, rtc_set_stored_dbias;
+// rtc_clk.c, rtc_clk_cpu_freq_to_pll_mhz). The digital setting is the eFuse
+// value DIG_DBIAS_HVT plus 3, at most the setting that reaches 1.3V. The RTC
+// setting is the lowest that reaches the digital voltage less 2.5mV. A chip
+// whose eFuse block version carries no calibration, or whose DIG_DBIAS_HVT is
+// 0, gets ESP-IDF's default of 28 for both. It writes the RTC setting first
+// and returns at least 40us after the second write.
+func raiseRegulators() {
+	dig, rtc := int32(28), int32(28)
+	hvt := int32(esp.EFUSE.RD_MAC_SPI_SYS_5.Get() >> 11 & 0x1f)
+	if regulatorCalibrated() && hvt != 0 {
+		dig = min(regulatorSetting(digVoltage, 13000), hvt+3)
+		rtc = regulatorSetting(rtcVoltage, digVoltage(dig)-250)
+	}
+	romI2CWriteRegMask(regulatorBlock, regulatorHost, regulatorRTC, 4, 0, uint32(rtc))
+	romI2CWriteRegMask(regulatorBlock, regulatorHost, regulatorDig, 4, 0, uint32(dig))
+	// 9600 cycles last at least 40us at any clock up to 240MHz.
+	start := ccount()
+	for ccount()-start < 9600 {
+	}
+}
+
+// regulatorCalibrated reports whether the eFuse block version is one ESP-IDF
+// reads the regulator calibration from: v0.1, v1.1, v1.2 and later, or v2.0
+// and later. BLK_VERSION_MINOR is in bits 26-24 of RD_MAC_SPI_SYS_3,
+// BLK_VERSION_MAJOR in bits 1-0 of RD_SYS_PART1_DATA4 (ESP-IDF efuse_struct.h).
+func regulatorCalibrated() bool {
+	minor := esp.EFUSE.RD_MAC_SPI_SYS_3.Get() >> 24 & 7
+	major := esp.EFUSE.RD_SYS_PART1_DATA4.Get() & 3
+	return (major <= 1 && minor == 1) || major > 1 || (major == 1 && minor >= 2)
+}
+
+// regulatorSetting answers the lowest setting from 15 to 30 at which voltage
+// reaches target, or 31 when none does, as ESP-IDF's search does.
+func regulatorSetting(voltage func(setting int32) int32, target int32) int32 {
+	setting := int32(15)
+	for ; setting < 31; setting++ {
+		if voltage(setting) >= target {
+			break
+		}
+	}
+	return setting
+}
+
+// digVoltage answers the digital regulator voltage at setting in units of
+// 0.1mV, from the eFuse fields K_DIG_LDO (RD_MAC_SPI_SYS_4 bits 26-20) and
+// V_DIG_DBIAS20 (RD_MAC_SPI_SYS_5 bits 10-3) and ESP-IDF's mid-point values
+// K_DIG_MID_MUL10000 211 and V_DIG_MID_MUL10000 10841 (soc/rtc.h).
+func digVoltage(setting int32) int32 {
+	k := signMagnitude(esp.EFUSE.RD_MAC_SPI_SYS_4.Get()>>20&0x7f, 6)
+	v := signMagnitude(esp.EFUSE.RD_MAC_SPI_SYS_5.Get()>>3&0xff, 7)
+	return 10841 + v*20 + (211+k)*(setting-20)
+}
+
+// rtcVoltage answers the RTC regulator voltage at setting in units of 0.1mV,
+// from the eFuse fields K_RTC_LDO (RD_MAC_SPI_SYS_4 bits 19-13) and
+// V_RTC_DBIAS20 (bits 4-0 in RD_MAC_SPI_SYS_4 bits 31-27, bits 7-5 in
+// RD_MAC_SPI_SYS_5 bits 2-0) and ESP-IDF's mid-point values
+// K_RTC_MID_MUL10000 198 and V_RTC_MID_MUL10000 10181 (soc/rtc.h).
+func rtcVoltage(setting int32) int32 {
+	w4 := esp.EFUSE.RD_MAC_SPI_SYS_4.Get()
+	k := signMagnitude(w4>>13&0x7f, 6)
+	v := signMagnitude((esp.EFUSE.RD_MAC_SPI_SYS_5.Get()&7)<<5|w4>>27, 7)
+	return 10181 + v*20 + (198+k)*(setting-20)
+}
+
+// signMagnitude answers the eFuse field x whose bit sign is the sign and
+// whose lower bits are the magnitude.
+func signMagnitude(x uint32, sign uint32) int32 {
+	magnitude := int32(x & (1<<sign - 1))
+	if x&(1<<sign) != 0 {
+		return -magnitude
+	}
+	return magnitude
+}
+
+// ccount answers the CPU cycle counter.
+func ccount() uint32 {
+	return uint32(device.AsmFull("rsr {}, CCOUNT", nil))
+}
+
+// romI2CWriteRegMask is rom_i2c_writeReg_Mask of the boot ROM (targets/esp32s3.ld).
+// It writes data to bits msb to lsb of register reg of block on host's
+// internal analog I2C bus.
+//
+//export rom_i2c_writeReg_Mask
+func romI2CWriteRegMask(block, host, reg, msb, lsb, data uint32)
 
 func init() {
 	// Initialize UART.
